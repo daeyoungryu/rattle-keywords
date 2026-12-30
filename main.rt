@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if op == 25 {
+            if !kernel::run(a, b, out) { return false; }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod kernel {
+    #![dialect(Rust)]
+
+    mod alphabet {
+        #![dialect(Rattle)]
+
+        // Slots 0..62 represent ASCII digits, uppercase letters, underscore
+        // and lowercase letters. Every other value is a word boundary.
+        #[total]
+        pub fn slot(c: u32) -> u32
+            ensures { c < 48 → result ≡ 63 }
+            ensures { 48 ≤ c → c ≤ 57 → result ≡ c - 48 }
+            ensures { 57 < c → c < 65 → result ≡ 63 }
+            ensures { 65 ≤ c → c ≤ 90 → result ≡ c - 55 }
+            ensures { 90 < c → c < 95 → result ≡ 63 }
+            ensures { c ≡ 95 → result ≡ 36 }
+            ensures { c ≡ 96 → result ≡ 63 }
+            ensures { 97 ≤ c → c ≤ 122 → result ≡ c - 60 }
+            ensures { 122 < c → result ≡ 63 }
+        {
+            if c < 48 { 63 }
+            else if c <= 57 { c - 48 }
+            else if c < 65 { 63 }
+            else if c <= 90 { c - 55 }
+            else if c == 95 { 36 }
+            else if c < 97 { 63 }
+            else if c <= 122 { c - 60 }
+            else { 63 }
+        }
+    }
+
+    struct Node {
+        next: [u32; 63],
+        term: Option<u32>,
+    }
+
+    fn empty() -> Node {
+        Node { next: [0; 63], term: None }
+    }
+
+    // A holds length-prefixed dictionary words. B packs four ASCII bytes
+    // per word. Final zero padding is a separator, just like an actual NUL.
+    pub fn run(a: &[u32], b: &[u32], out: &mut Vec<u8>) -> bool {
+        if b.len() > 1048576 { return false; }
+        let mut nodes = vec![empty()];
+        let mut id = 0u32;
+        let mut pos = 0;
+        let mut letters = 0;
+        while pos < a.len() {
+            let n = a[pos] as usize;
+            pos += 1;
+            if n == 0 || n > 64 || n > a.len() - pos || id >= 8192 { return false; }
+            letters += n;
+            if letters > 65536 { return false; }
+            let mut at = 0usize;
+            for &c in &a[pos..pos+n] {
+                let slot = alphabet::slot(c) as usize;
+                if slot == 63 { return false; }
+                if nodes[at].next[slot] == 0 {
+                    nodes[at].next[slot] = nodes.len() as u32;
+                    nodes.push(empty());
+                }
+                at = nodes[at].next[slot] as usize;
+            }
+            nodes[at].term = Some(id);
+            id += 1;
+            pos += n;
+        }
+
+        // A missing edge rules out the entire current token. Resume only
+        // after a separator, so neither prefixes nor suffixes can match.
+        let mut at = 0usize;
+        let mut viable = true;
+        for &word in b {
+            for c in word.to_le_bytes() {
+                if c > 127 { return false; }
+                let slot = alphabet::slot(c as u32) as usize;
+                if slot == 63 {
+                    if let Some(index) = nodes[at].term { crate::emit(out, index); }
+                    at = 0;
+                    viable = true;
+                } else if viable {
+                    at = nodes[at].next[slot] as usize;
+                    viable = at != 0;
+                }
+            }
+        }
+        if let Some(index) = nodes[at].term { crate::emit(out, index); }
+        true
+    }
+}
+
